@@ -17,8 +17,8 @@ use {
         account_storage::AccountStoragesOrderer,
         account_storage_entry::AccountStorageEntry,
         account_storage_reader::{
-            ACCOUNT_STORAGE_MAX_BUFFER_SIZE, AccountStorageReader, TombstonesFilter,
-            open_storage_files, storage_file_buf_reader,
+            ACCOUNT_STORAGE_MAX_BUFFER_SIZE, AccountStorageReader, SupersededTombstones,
+            TombstonesFilter, open_storage_files, storage_file_buf_reader,
         },
         accounts_file::AccountsFile,
     },
@@ -46,6 +46,9 @@ const STORAGE_FILE_OPEN_CHUNK_SIZE: usize = 25
         + INTERLEAVE_TAR_ENTRIES_SMALL_TO_LARGE_RATIO.1);
 
 /// Archives a snapshot into `archive_path`
+///
+/// Capture the storages after flushing and cleaning through `snapshot_slot`.
+/// For an incremental snapshot include only slots above the full snapshot base.
 pub fn archive_snapshot(
     snapshot_archive_kind: SnapshotArchiveKind,
     snapshot_slot: Slot,
@@ -113,6 +116,17 @@ pub fn archive_snapshot(
         archive_format.extension(),
     ));
 
+    // Cleaning through the snapshot slot leaves only the latest indexed
+    // version of each key. Only incrementals need to propagate deletions.
+    let superseded;
+    let tombstones_filter = match snapshot_archive_kind {
+        SnapshotArchiveKind::Full => TombstonesFilter::Exclude,
+        SnapshotArchiveKind::Incremental(_) => {
+            superseded = SupersededTombstones::new(snapshot_storages)?;
+            TombstonesFilter::ExcludeSuperseded(&superseded)
+        }
+    };
+
     {
         let archive_writer = large_file_buf_writer(&staging_archive_path, io_setup)
             .map_err(|err| E::CreateArchiveFile(err, staging_archive_path.clone()))?;
@@ -147,14 +161,6 @@ pub fn archive_snapshot(
             let use_page_cache =
                 matches!(snapshot_archive_kind, SnapshotArchiveKind::Incremental(_));
             let use_direct_io = io_setup.use_direct_io && !use_page_cache;
-
-            // Tombstones must always be included in the snapshot archive.
-            // This is to handle the scenario where a long-running RPC scan_accounts()
-            // causes snapshot handling to flush the write cache _without_ also cleaning,
-            // which could allow an account to have duplicates: an older open version and a new closed (zero lamport) version.
-            // If the newer closed (tombstone) version is filtered out, the older open
-            // version would remain, and revive the now-zombie account.
-            let tombstones_filter = TombstonesFilter::Include;
 
             // Walk storages and their (lazily-opened) file handles in chunks,
             // bounding how many archive-mode fds are simultaneously open.

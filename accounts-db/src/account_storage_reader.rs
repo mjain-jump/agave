@@ -2,7 +2,7 @@ use {
     crate::{
         account_info::Offset,
         account_storage_entry::AccountStorageEntry,
-        accounts_file::OpenFileForBulkRead,
+        accounts_file::{AccountsFileError, OpenFileForBulkRead},
         append_vec::{AppendVec, AppendVecAccountWriter},
     },
     agave_fs::{
@@ -15,6 +15,7 @@ use {
         cmp,
         io::{self, Write},
         ops::ControlFlow,
+        sync::Arc,
     },
 };
 
@@ -84,13 +85,59 @@ pub fn open_storage_files<'s>(
         .map(move |storage| storage.accounts.open_file_for_bulk_read(use_direct_io))
 }
 
-/// Should tombstones be included or excluded when reading from storage?
+/// Tombstones superseded by a later write in the same incremental snapshot.
+/// Cleaning removes tombstones from the index, so reopening a key cannot
+/// mark its previous tombstone obsolete.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SupersededTombstones {
+    offsets: ahash::HashMap<Slot, Vec<Offset>>,
+}
+
+impl SupersededTombstones {
+    /// Use only the captured storages in (full snapshot slot, snapshot slot].
+    /// The live accounts index may already reflect writes past the snapshot.
+    pub fn new(storages: &[Arc<AccountStorageEntry>]) -> Result<Self, AccountsFileError> {
+        let mut ordered: Vec<_> = storages.iter().collect();
+        ordered.sort_unstable_by_key(|storage| storage.slot());
+
+        let mut pending = ahash::HashMap::default();
+        let mut offsets = ahash::HashMap::<Slot, Vec<Offset>>::default();
+        for storage in ordered {
+            // Don't hold the lock across file I/O while cleaning can still run.
+            let tombstones = storage.tombstone_offsets_read_lock().clone();
+            if pending.is_empty() && tombstones.is_empty() {
+                continue;
+            }
+            // Any later write supersedes the previous tombstone, even if the
+            // write itself was subsequently overwritten. Only track tombstones,
+            // since cleaning has already handled all indexed versions.
+            storage
+                .accounts
+                .scan_accounts_without_data(|offset, account| {
+                    let previous = if account.lamports == 0 && tombstones.contains(&offset) {
+                        pending.insert(*account.pubkey, (storage.slot(), offset))
+                    } else {
+                        pending.remove(account.pubkey)
+                    };
+                    if let Some((slot, offset)) = previous {
+                        offsets.entry(slot).or_default().push(offset);
+                    }
+                    ControlFlow::Continue(())
+                })?;
+        }
+        Ok(Self { offsets })
+    }
+}
+
+/// Which tombstones to include when reading from storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TombstonesFilter {
+pub enum TombstonesFilter<'a> {
     /// tombstones are included when reading from storage
     Include,
     /// tombstones are excluded when reading from storage
     Exclude,
+    /// Keep a deletion only if it is the last write in this incremental snapshot.
+    ExcludeSuperseded(&'a SupersededTombstones),
 }
 
 /// A wrapper type around `AccountStorageEntry` that scans accounts into an archive writer.
@@ -116,7 +163,7 @@ impl<'s, 'r, R: RequiredLenBufFileRead<'s>> AccountStorageReader<'s, 'r, R> {
     pub fn new(
         storage: &'s AccountStorageEntry,
         snapshot_slot: Option<Slot>,
-        tombstones_filter: TombstonesFilter,
+        tombstones_filter: TombstonesFilter<'_>,
         file_reader: &'r mut R,
     ) -> io::Result<Self> {
         let mut excluded_accounts: Vec<_> = storage
@@ -124,10 +171,18 @@ impl<'s, 'r, R: RequiredLenBufFileRead<'s>> AccountStorageReader<'s, 'r, R> {
             .filter_obsolete_accounts(snapshot_slot)
             .collect();
 
-        if tombstones_filter == TombstonesFilter::Exclude {
-            let tombstone_offsets = storage.tombstone_offsets_read_lock();
-            // Tombstones are zero-lamport accounts, which store no data.
-            excluded_accounts.extend(tombstone_offsets.iter().map(|offset| (*offset, 0)));
+        // Tombstones are zero-lamport accounts, which store no data.
+        match tombstones_filter {
+            TombstonesFilter::Include => (),
+            TombstonesFilter::Exclude => {
+                let offsets = storage.tombstone_offsets_read_lock();
+                excluded_accounts.extend(offsets.iter().map(|offset| (*offset, 0)));
+            }
+            TombstonesFilter::ExcludeSuperseded(superseded) => {
+                if let Some(offsets) = superseded.offsets.get(&storage.slot()) {
+                    excluded_accounts.extend(offsets.iter().map(|offset| (*offset, 0)));
+                }
+            }
         }
 
         let excluded_size: usize = excluded_accounts
@@ -236,6 +291,43 @@ mod tests {
         tempfile::TempDir,
         test_case::{test_case, test_matrix},
     };
+
+    #[test_case(AccountsFileProvider::AppendVec)]
+    #[test_case(AccountsFileProvider::Split)]
+    fn test_incremental_tombstones_after_shrink(provider: AccountsFileProvider) {
+        // The intervening, now obsolete, reopening was removed by shrink.
+        // Both remaining storages have only a tombstone for the same key.
+        let dir = TempDir::new().unwrap();
+        let key = Pubkey::new_unique();
+        let closed = AccountSharedData::default();
+        let storages = [3, 1].map(|slot| {
+            let storage = AccountStorageEntry::new(dir.path(), slot, 0, 4096, provider);
+            let offsets = storage
+                .write_accounts(&(slot, &[(&key, &closed)][..]))
+                .unwrap();
+            storage.batch_insert_tombstone_offsets(offsets);
+            Arc::new(storage)
+        });
+        let superseded = SupersededTombstones::new(&storages).unwrap();
+        for (storage, expected_len) in storages
+            .iter()
+            .zip([AppendVec::calculate_stored_size(0), 0])
+        {
+            let mut reader = accounts_file::new_scan_accounts_reader();
+            storage.accounts.set_file_on_reader(&mut reader).unwrap();
+            let archive_reader = AccountStorageReader::new(
+                storage,
+                Some(3),
+                TombstonesFilter::ExcludeSuperseded(&superseded),
+                &mut reader,
+            )
+            .unwrap();
+            assert_eq!(archive_reader.len_for_archive(), expected_len);
+            let mut bytes = Vec::new();
+            archive_reader.write_to(&mut bytes).unwrap();
+            assert_eq!(bytes.len(), expected_len);
+        }
+    }
 
     #[test_case(AccountsFileProvider::AppendVec)]
     #[test_case(AccountsFileProvider::Split)]
@@ -358,7 +450,7 @@ mod tests {
     )]
     fn test_account_storage_reader_with_excluded_accounts(
         accounts_file_provider: AccountsFileProvider,
-        test_case: (usize, usize, usize, TombstonesFilter),
+        test_case: (usize, usize, usize, TombstonesFilter<'static>),
     ) {
         let (total_accounts, num_tombstones, num_obsolete, tombstones_filter) = test_case;
 
